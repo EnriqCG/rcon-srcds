@@ -11,6 +11,7 @@ class RCON {
     connection!: Socket
     connected: boolean
     authenticated: boolean
+    private pendingWrites: Array<(err: Error) => void> = []
 
     /**
      * Source RCON (https://developer.valvesoftware.com/wiki/Source_RCON)
@@ -88,18 +89,26 @@ class RCON {
      */
     private connect(): Promise<void> {
         return new Promise((resolve, reject) => {
-            this.connection = createConnection({
+            const connection = createConnection({
                 host: this.host,
                 port: this.port
             }, () => {
-                if (this.connection) this.connection.removeListener('error', reject)
+                connection.removeListener('error', reject)
                 this.connected = true
                 resolve()
             })
 
-            this.connection.once('error', reject)
-            this.connection.setTimeout(this.timeout)
-
+            this.connection = connection
+            connection.once('close', () => {
+                if (this.connection !== connection) return
+                this.connected = false
+                this.authenticated = false
+                const pending = this.pendingWrites.slice()
+                this.pendingWrites.length = 0
+                pending.forEach((abort) => abort(Error('Connection closed')))
+            })
+            connection.once('error', reject)
+            connection.setTimeout(this.timeout)
         })
     }
 
@@ -146,6 +155,23 @@ class RCON {
 
             let response = ''
 
+            const cleanup = (): void => {
+                this.connection.removeListener('data', onData)
+                this.connection.removeListener('error', onError)
+                const index = this.pendingWrites.indexOf(abort)
+                if (index >= 0) this.pendingWrites.splice(index, 1)
+            }
+
+            const settle = (value: string | boolean): void => {
+                cleanup()
+                resolve(value)
+            }
+
+            const abort = (err: Error): void => {
+                cleanup()
+                reject(err)
+            }
+
             const onData = (packet: Buffer): void => {
                 const decodedPacket = packets.decode(packet, this.encoding)
 
@@ -154,13 +180,7 @@ class RCON {
                 if (type === protocol.SERVERDATA_AUTH && decodedPacket.type !== protocol.SERVERDATA_AUTH_RESPONSE) {
                     return
                 } else if (type === protocol.SERVERDATA_AUTH && decodedPacket.type === protocol.SERVERDATA_AUTH_RESPONSE) {
-                    if (decodedPacket.id === protocol.ID_AUTH) {
-                        resolve(true)
-                    } else {
-                        resolve(false)
-                    }
-
-                    this.connection.removeListener('data', onData)
+                    settle(decodedPacket.id === protocol.ID_AUTH)
                 } else if (id === decodedPacket.id || decodedPacket.id === protocol.ID_TERM) {
                     // don't add the termination packet.
                     if (decodedPacket.id != protocol.ID_TERM) {
@@ -170,21 +190,15 @@ class RCON {
                     // Hack to cope with multipacket responses.
                     // see https://developer.valvesoftware.com/wiki/Talk:Source_RCON_Protocol#How_to_receive_split_response?
                     if (decodedPacket.size > 3700) {
-                        const encodedTerminationPacket = packets.encode(protocol.SERVERDATA_RESPONSE_VALUE, protocol.ID_TERM, '');
-                        this.connection.write(encodedTerminationPacket);
+                        const encodedTerminationPacket = packets.encode(protocol.SERVERDATA_RESPONSE_VALUE, protocol.ID_TERM, '')
+                        this.connection.write(encodedTerminationPacket)
                     } else if (decodedPacket.size <= 3700) { // no need to check for ID_TERM here, since this packet will always be < 3700
-                        this.connection.removeListener('data', onData);
-                        resolve(response);
+                        settle(response)
                     }
                 }
-
-                this.connection.removeListener('error', onError)
             }
 
-            const onError = (e: Error): void => {
-                this.connection.removeListener('data', onData)
-                reject(e)
-            }
+            const onError = (err: Error): void => abort(err)
 
             const encodedPacket = packets.encode(type, id, body, this.encoding)
 
@@ -193,6 +207,7 @@ class RCON {
                 return
             }
 
+            this.pendingWrites.push(abort)
             this.connection.on('data', onData)
             this.connection.on('error', onError)
             this.connection.write(encodedPacket)
@@ -209,3 +224,15 @@ interface RCONOptions {
 }
 
 export default RCON
+
+/**
+ * Prevents issues in some environments, tested to not break compatibility for any targets.
+ * 
+ * Still requires this garbage in ESM environments unfortunately to not break typescript in old CJS / `esModuleInterop: false` environments.
+ * ```ts
+ * import RconImport from 'rcon-srcds'
+ * const Rcon = RconImport.default
+ */ 
+module.exports = RCON
+module.exports.default = RCON
+module.exports.__esModule = true
