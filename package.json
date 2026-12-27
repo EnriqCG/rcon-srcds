@@ -43,7 +43,7 @@
   "homepage": "https://github.com/EnriqCG/rcon-srcds",
   "devDependencies": {
     "@eslint/js": "^10.0.0",
-    "@types/node": "^22.0.0",
+    "@types/node": "^22.20.8",
     "eslint": "^10.2.0",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.0.0"
